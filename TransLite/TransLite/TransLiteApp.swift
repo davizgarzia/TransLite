@@ -44,9 +44,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
         // Setapp updated the app in the background: offer its release notes
         SetappManager.shared.showReleaseNotesWindowIfNeeded()
-        #else
+        #elseif !LICENSE_SANDBOX
         // Initialize Sparkle updater
         updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+        #endif
+
+        #if LICENSE_SANDBOX
+        // This build tests licensing only and needs no Accessibility access.
+        UserDefaults.standard.register(defaults: ["hasSeenWelcome": true, "onboardingComplete": true])
         #endif
 
         // Initialize the view model
@@ -71,6 +76,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        #if LICENSE_SANDBOX
+        statusBarController?.showPopover(activating: true)
+        #else
         // Initialize the hotkey manager with double-tap support
         hotkeyManager = HotkeyManager(
             onSingleTap: { [weak self] in
@@ -85,6 +93,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let savedKeyCode = UserDefaults.standard.integer(forKey: "hotkeyKeyCode")
         let keyCode = savedKeyCode > 0 ? UInt32(savedKeyCode) : HotkeyManager.defaultKeyCode
         hotkeyManager?.registerHotkey(keyCode: keyCode)
+        #endif
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -80,10 +80,13 @@ struct PopoverView: View {
         .onAppear {
             viewModel.refreshAccessibilityStatus()
             viewModel.refreshLicenseStatus()
+            viewModel.checkLicense()
             hotkeyLetter = String(HotkeyManager.character(for: viewModel.hotkeyKeyCode) ?? "T")
+            #if !LICENSE_SANDBOX
             if viewModel.autoPasteEnabled && !viewModel.hasAccessibilityPermission {
                 viewModel.startPermissionPolling()
             }
+            #endif
         }
         .onDisappear {
             viewModel.stopPermissionPolling()
@@ -106,8 +109,13 @@ struct PopoverView: View {
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 18, height: 15)
 
+            #if LICENSE_SANDBOX
+            Text("TransLite Test")
+                .font(.system(size: 13, weight: .semibold))
+            #else
             Text("TransLite")
                 .font(.system(size: 13, weight: .semibold))
+            #endif
 
             // Each paid tier wears its own badge
             if let badge = headerBadge {
@@ -159,7 +167,7 @@ struct PopoverView: View {
         #if SETAPP
         return nil
         #else
-        return viewModel.licenseKind.map { $0 == .pro ? "PRO" : "BYOK" }
+        return viewModel.licenseKind.map { $0 == .pro ? "PRO" : "LIFETIME" }
         #endif
     }
 
@@ -229,7 +237,10 @@ struct PopoverView: View {
 
                     Spacer()
 
-                    if showingLicenseInput && !viewModel.licenseKeyInput.isEmpty {
+                    if viewModel.hasStoredLicense {
+                        Button("Remove license") { viewModel.deactivateLicense() }
+                            .disabled(viewModel.isActivatingLicense)
+                    } else if showingLicenseInput && !viewModel.licenseKeyInput.isEmpty {
                         Button("Save") {
                             viewModel.activateLicense()
                         }
@@ -239,9 +250,19 @@ struct PopoverView: View {
                         .disabled(viewModel.isActivatingLicense)
                     } else {
                         if !showingLicenseInput {
-                            Button("Go Pro") {
-                                viewModel.openProCheckout(source: "license_row")
+                            Menu("Upgrade") {
+                                Button("Pro · €3.95/month") {
+                                    viewModel.openProCheckout(yearly: false, source: "license_row")
+                                }
+                                Button("Pro · €29/year") {
+                                    viewModel.openProCheckout(yearly: true, source: "license_row")
+                                }
+                                Divider()
+                                Button("Lifetime · €14.95 once · Your own API key") {
+                                    viewModel.openPurchasePage()
+                                }
                             }
+                            .fixedSize()
                             .font(.system(size: 9, weight: .medium))
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
@@ -264,7 +285,7 @@ struct PopoverView: View {
                 .frame(height: 36)
 
                 // Expandable license input
-                if showingLicenseInput {
+                if showingLicenseInput && !viewModel.hasStoredLicense {
                     TextField("License key", text: $viewModel.licenseKeyInput)
                         .textFieldStyle(.plain)
                         .padding(6)
@@ -291,8 +312,7 @@ struct PopoverView: View {
     }
 
     private var lockedLanguageHint: String {
-        let allowed = (viewModel.freeLimits.allowedTargets ?? []).joined(separator: ", ")
-        return "Free plan translates to \(allowed) only — upgrade to unlock"
+        return "Unlock all languages with Lifetime · €14.95 once · Your own API key"
     }
 
     private var translationCard: some View {
@@ -1163,7 +1183,8 @@ struct PopoverView: View {
             Text(viewModel.statusMessage)
                 .font(.system(size: 10))
                 .foregroundColor(.secondary)
-                .lineLimit(1)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer()
         }
     }
@@ -1176,7 +1197,7 @@ struct PopoverView: View {
 
             Spacer()
 
-            #if DEBUG
+            #if DEBUG && !LICENSE_SANDBOX
             DebugMenu(viewModel: viewModel)
                 .padding(.trailing, 8)
             #endif
@@ -1409,16 +1430,18 @@ private struct MoreOptionsMenu: View {
             #if SETAPP
             // Setapp handles updates and billing — no tiers to speak of
             Text("Provided by Setapp")
+            #elseif LICENSE_SANDBOX
+            Text("Licensing Sandbox")
             #else
             Button("Check for Updates...") {
                 AppDelegate.shared?.updaterController?.checkForUpdates(nil)
             }
             #endif
 
-            if viewModel.licenseKind != nil {
+            if viewModel.hasStoredLicense {
                 Divider()
 
-                if viewModel.licenseKind == .pro {
+                if viewModel.hasProPurchase {
                     Button("Manage Subscription...") {
                         viewModel.openManageSubscription()
                     }

@@ -7,7 +7,7 @@ import Foundation
 final class ProxyClient {
     static let shared = ProxyClient()
 
-    private let baseURL = URL(string: "https://translite-api.translite-api.workers.dev")!
+    private let baseURL = LicenseManager.workerURL
 
     private let session = URLSession.shared
 

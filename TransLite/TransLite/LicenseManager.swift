@@ -3,7 +3,7 @@ import Security
 import IOKit
 
 /// Which product a license key belongs to.
-enum LicenseKind: String {
+enum LicenseKind: String, Codable {
     /// Pro subscription: translations run through our proxy with high limits.
     case pro
     /// Lifetime BYOK license: unlocks configuring the user's own API keys.
@@ -24,71 +24,215 @@ final class LicenseManager {
 
     // Keep the historical service name: existing licenses and instance ids
     // were stored under it before the trial was removed.
+    #if LICENSE_SANDBOX
+    private let service = "com.translite.trial.sandbox"
+    #else
     private let service = "com.translite.trial"
+    #endif
     private let licenseKey = "license-key"
     private let licenseKindKey = "license-kind"
     private let licenseInstanceKey = "license-instance-id"
 
-    private init() {}
+    private let session: URLSession
+    private let purchaseKey = "worker-purchase-v1"
+
+    // A single Keychain item prevents a partially saved purchase from being
+    // mistaken for a historical, untyped BYOK license.
+    private struct Purchase: Codable, Equatable {
+        let key: String
+        let kind: LicenseKind
+        let instance: String
+        var suspended: Bool
+    }
+
+    private var purchase: Purchase? {
+        guard let json = getString(forKey: purchaseKey) else { return nil }
+        return try? JSONDecoder().decode(Purchase.self, from: Data(json.utf8))
+    }
+
+    private func persist(_ record: Purchase) -> Bool {
+        guard let data = try? JSONEncoder().encode(record) else { return false }
+        return saveString(String(decoding: data, as: UTF8.self), forKey: purchaseKey)
+    }
+
+    #if LICENSE_TESTS
+    private var storage: [String: String]
+    init(session: URLSession = .shared, seed: [String: String] = [:]) {
+        self.session = session
+        self.storage = seed
+    }
+    #else
+    private init() { session = .shared }
+    #endif
+
+    static var workerURL: URL {
+        #if LICENSE_SANDBOX
+        return URL(string: "https://translite-licenses-sandbox.translite-api.workers.dev")!
+        #else
+        return URL(string: "https://translite-api.translite-api.workers.dev")!
+        #endif
+    }
+
+    var usesWorker: Bool { purchase != nil }
+    var hasStoredLicense: Bool { usesWorker || getLicenseKey() != nil }
+    var hasProPurchase: Bool { (purchase?.kind ?? licenseKind) == .pro }
+
+    enum Failure: LocalizedError {
+        case denied, unavailable, storage, alreadyLinked
+        var errorDescription: String? {
+            switch self {
+            case .denied: return "Check your license key and device limit."
+            case .unavailable: return "Couldn’t reach the license service. Try again."
+            case .storage: return "Couldn’t update your login keychain. Please unlock it and try again."
+            case .alreadyLinked: return "Remove your current license before adding another."
+            }
+        }
+    }
+
+    private struct Reply: Decodable {
+        struct Instance: Decodable { let id: String }
+        let activated: Bool?
+        let valid: Bool?
+        let deactivated: Bool?
+        let kind: LicenseKind?
+        let instance: Instance?
+    }
+
+    private func call(_ action: String, key: String, instance: String? = nil) async throws -> Reply {
+        var request = URLRequest(url: Self.workerURL.appendingPathComponent("v1/licenses/" + action))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body = ["license_key": key]
+        if let instance { body["instance_id"] = instance }
+        else { body["instance_name"] = deviceId }
+        request.httpBody = try JSONEncoder().encode(body)
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else { throw Failure.unavailable }
+        if http.statusCode == 403,
+           (try? JSONDecoder().decode(Reply.self, from: data))?.valid == false { throw Failure.denied }
+        guard http.statusCode == 200,
+              let reply = try? JSONDecoder().decode(Reply.self, from: data) else { throw Failure.unavailable }
+        return reply
+    }
+
+    @MainActor private var checking = false
+    @MainActor private var nextCheck = Date.distantPast
+
+    // Keep the last known entitlement on connectivity failures. Retain the
+    // activation on a server denial so a recovered subscription can resume.
+    @MainActor func revalidateIfNeeded() async {
+        guard !checking, Date() >= nextCheck, var current = purchase else { return }
+        checking = true
+        defer { checking = false }
+        nextCheck = Date().addingTimeInterval(60)
+        let suspended: Bool
+        do {
+            let reply = try await call("validate", key: current.key)
+            guard reply.valid == true, reply.kind == current.kind,
+                  reply.instance?.id == current.instance else { return }
+            suspended = false
+        } catch Failure.denied {
+            suspended = true
+        } catch { return }
+        guard purchase == current else { return }
+        if current.suspended != suspended {
+            current.suspended = suspended
+            guard persist(current) else { return }
+        }
+        nextCheck = Date().addingTimeInterval(suspended ? 60 : 900)
+    }
 
     // MARK: - License Management
 
     var isLicensed: Bool {
-        getLicenseKey() != nil
+        licenseKind != nil
     }
 
     /// The stored license key, needed by the proxy for Pro requests.
     var storedLicenseKey: String? {
-        getLicenseKey()
+        if let purchase { return purchase.suspended ? nil : purchase.key }
+        return getLicenseKey()
     }
 
     /// Kind of the stored license. Licenses saved before kinds existed
     /// (early BYOK buyers) have no stored kind and default to .byok.
     var licenseKind: LicenseKind? {
-        guard isLicensed else { return nil }
+        if let purchase { return purchase.suspended ? nil : purchase.kind }
+        guard getLicenseKey() != nil else { return nil }
         guard let raw = getString(forKey: licenseKindKey),
               let kind = LicenseKind(rawValue: raw) else { return .byok }
         return kind
     }
 
-    /// Validates and saves a license key using LemonSqueezy API
-    /// - Parameter key: The license key to validate
-    /// - Returns: True if the license is valid and was saved
-    func activateLicense(_ key: String) async -> Bool {
-        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else { return false }
+    @MainActor func activateLicense(_ raw: String) async throws {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw Failure.denied }
+        guard !hasStoredLicense else { throw Failure.alreadyLinked }
 
-        // Validate against LemonSqueezy API
-        guard let result = await validateWithLemonSqueezy(trimmedKey) else {
-            return false
+        if key.uppercased().hasPrefix("TL-") {
+            let canonical = "TL-" + key.dropFirst(3).lowercased()
+            guard canonical.utf8.count == 43,
+                  canonical.dropFirst(3).allSatisfy({ $0.isASCII && $0.isHexDigit }) else { throw Failure.denied }
+            return try await activateWorker(canonical)
         }
 
-        saveLicenseKey(trimmedKey)
+        #if LICENSE_SANDBOX && !LICENSE_TESTS
+        // Never consume a real Lemon Squeezy seat from the isolated test app.
+        throw Failure.denied
+        #elseif IMPORTED_LIFETIME && !LICENSE_SANDBOX
+        // Enable only after the final Lemon Squeezy snapshot and Worker cutover.
+        return try await activateWorker(key)
+        #else
+        guard let result = await validateWithLemonSqueezy(key) else { throw Failure.denied }
         let kind: LicenseKind = Self.proProductIDs.contains(result.productID) ? .pro : .byok
-        saveString(kind.rawValue, forKey: licenseKindKey)
-        if let instanceID = result.instanceID {
-            saveString(instanceID, forKey: licenseInstanceKey)
-        }
-        return true
+        guard saveString(kind.rawValue, forKey: licenseKindKey),
+              result.instanceID.map({ saveString($0, forKey: licenseInstanceKey) }) ?? true,
+              saveString(key, forKey: licenseKey) else { throw Failure.storage }
+        if result.instanceID == nil { deleteString(forKey: licenseInstanceKey) }
+        #endif
     }
 
-    /// Unlinks the license from this Mac: frees the activation seat in
-    /// LemonSqueezy (so the key can be activated elsewhere) and removes the
-    /// local copy. For Pro this does NOT cancel the subscription — billing
-    /// is managed in the LemonSqueezy customer portal.
-    func deactivateLicense() async {
-        if let key = getLicenseKey(),
-           let instanceID = getString(forKey: licenseInstanceKey) {
+    @MainActor private func activateWorker(_ canonical: String) async throws {
+        let reply = try await call("activate", key: canonical)
+        guard reply.activated == true, reply.valid == true, let kind = reply.kind,
+              let id = reply.instance?.id, !id.isEmpty else { throw Failure.unavailable }
+        guard persist(Purchase(key: canonical, kind: kind, instance: id, suspended: false)) else {
+            _ = try? await call("deactivate", key: canonical, instance: id)
+            throw Failure.storage
+        }
+        nextCheck = Date().addingTimeInterval(900)
+    }
+
+    @MainActor func deactivateLicense() async throws {
+        if let current = purchase {
+            let response = try await call("deactivate", key: current.key, instance: current.instance)
+            guard response.deactivated == true else { throw Failure.unavailable }
+            deleteString(forKey: purchaseKey)
+            guard purchase == nil else { throw Failure.storage }
+            return
+        }
+        #if IMPORTED_LIFETIME && !LICENSE_SANDBOX
+        if let key = getLicenseKey(), licenseKind == .byok {
+            // Some early builds saved the device but not the activation UUID.
+            // Look up the current UUID without consuming a second seat.
+            let record = try await call("validate", key: key)
+            guard record.valid == true, record.kind == .byok,
+                  let id = record.instance?.id, !id.isEmpty else { throw Failure.unavailable }
+            let response = try await call("deactivate", key: key, instance: id)
+            guard response.deactivated == true else { throw Failure.unavailable }
+            removeLicense()
+            return
+        }
+        #endif
+        if let key = getLicenseKey(), let instanceID = getString(forKey: licenseInstanceKey) {
             var request = URLRequest(url: URL(string: "https://api.lemonsqueezy.com/v1/licenses/deactivate")!)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            request.httpBody = try? JSONSerialization.data(withJSONObject: [
-                "license_key": key,
-                "instance_id": instanceID
-            ])
-            // Best effort: the local removal happens regardless
-            _ = try? await URLSession.shared.data(for: request)
+            request.httpBody = try JSONEncoder().encode(["license_key": key, "instance_id": instanceID])
+            // Preserve the original best-effort behavior for legacy installs.
+            _ = try? await session.data(for: request)
         }
         removeLicense()
     }
@@ -115,7 +259,7 @@ final class LicenseManager {
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
 
             guard let httpResponse = response as? HTTPURLResponse else {
                 return nil
@@ -157,6 +301,7 @@ final class LicenseManager {
     }
 
     func removeLicense() {
+        deleteString(forKey: purchaseKey)
         deleteLicenseKey()
         deleteString(forKey: licenseKindKey)
         deleteString(forKey: licenseInstanceKey)
@@ -204,29 +349,31 @@ final class LicenseManager {
 
     // MARK: - Keychain Helpers
 
-    private func saveString(_ value: String, forKey key: String) {
-        guard let data = value.data(using: .utf8) else { return }
-
-        // Delete existing
-        let deleteQuery: [String: Any] = [
+    @discardableResult
+    private func saveString(_ value: String, forKey key: String) -> Bool {
+        #if LICENSE_TESTS
+        storage[key] = value
+        return true
+        #else
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key
         ]
-        SecItemDelete(deleteQuery as CFDictionary)
-
-        // Add new
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        ]
-        SecItemAdd(query as CFDictionary, nil)
+        let data = Data(value.utf8)
+        let update = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
+        query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+        #endif
     }
 
     private func getString(forKey key: String) -> String? {
+        #if LICENSE_TESTS
+        return storage[key]
+        #else
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -244,6 +391,7 @@ final class LicenseManager {
             return nil
         }
         return string
+        #endif
     }
 
     private func saveLicenseKey(_ key: String) {
@@ -255,12 +403,16 @@ final class LicenseManager {
     }
 
     private func deleteString(forKey key: String) {
+        #if LICENSE_TESTS
+        storage.removeValue(forKey: key)
+        #else
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key
         ]
         SecItemDelete(query as CFDictionary)
+        #endif
     }
 
     private func deleteLicenseKey() {

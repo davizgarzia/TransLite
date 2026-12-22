@@ -267,6 +267,7 @@ final class AppViewModel: ObservableObject {
         }
 
         #if !SETAPP
+        checkLicense()
         // Keep free-tier limits in sync with the server (fire and forget)
         Task { [weak self] in
             await ProxyClient.shared.refreshLimits()
@@ -429,6 +430,11 @@ final class AppViewModel: ObservableObject {
         #else
         refreshLicenseStatus()
 
+        checkLicense()
+        #if LICENSE_SANDBOX
+        statusMessage = "This build tests licenses only. Translations are disabled."
+        return nil
+        #else
         // Pro subscribers always go through the proxy with their key
         if licenseKind == .pro, let key = licenseManager.storedLicenseKey {
             return .proxy(licenseKey: key)
@@ -458,6 +464,7 @@ final class AppViewModel: ObservableObject {
             }
             return .byok(provider: .claude, apiKey: key)
         }
+        #endif
         #endif
     }
 
@@ -982,70 +989,108 @@ final class AppViewModel: ObservableObject {
         #endif
     }
 
-    func activateLicense() {
-        let trimmedKey = licenseKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    var hasStoredLicense: Bool {
+        #if SETAPP
+        return false
+        #else
+        return licenseManager.hasStoredLicense
+        #endif
+    }
 
+    var hasProPurchase: Bool { licenseManager.hasProPurchase }
+
+    func checkLicense() {
+        #if !SETAPP
+        guard licenseManager.usesWorker, !isActivatingLicense else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            await licenseManager.revalidateIfNeeded()
+            guard !isActivatingLicense else { return }
+            refreshLicenseStatus()
+            if hasStoredLicense && licenseKind == nil {
+                statusMessage = "License inactive. Check your plan or remove the license from this Mac."
+            }
+        }
+        #endif
+    }
+
+    func activateLicense() {
+        guard !isActivatingLicense else { return }
+        let trimmedKey = licenseKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
             statusMessage = "Please enter a license key"
             return
         }
-
         isActivatingLicense = true
         statusMessage = "Activating license..."
-
         Task {
-            let success = await licenseManager.activateLicense(trimmedKey)
-
-            if success {
-                licenseKind = licenseManager.licenseKind
+            defer { isActivatingLicense = false }
+            do {
+                try await licenseManager.activateLicense(trimmedKey)
+                refreshLicenseStatus()
                 licenseKeyInput = ""
                 statusMessage = "License activated!"
-            } else {
-                statusMessage = "Invalid license key"
+            } catch {
+                statusMessage = error.localizedDescription
             }
-
-            isActivatingLicense = false
         }
     }
 
-    /// Unlinks the license from this Mac (freeing the LemonSqueezy
-    /// activation seat). Pro billing is unaffected — that's managed in the
-    /// customer portal.
     func deactivateLicense() {
+        guard !isActivatingLicense else { return }
+        isActivatingLicense = true
         Task {
-            await licenseManager.deactivateLicense()
-            refreshLicenseStatus()
-            statusMessage = "License removed from this Mac"
+            defer { isActivatingLicense = false }
+            do {
+                try await licenseManager.deactivateLicense()
+                refreshLicenseStatus()
+                statusMessage = "License removed from this Mac"
+            } catch {
+                statusMessage = error.localizedDescription
+            }
         }
     }
 
-    /// Opens the LemonSqueezy customer portal, where subscribers can
-    /// cancel or update their Pro subscription.
     func openManageSubscription() {
-        if let url = URL(string: "https://translite.lemonsqueezy.com/billing") {
-            NSWorkspace.shared.open(url)
-        }
+        #if LICENSE_SANDBOX
+        statusMessage = "Billing is disabled in this test build."
+        #else
+        let portal = licenseManager.usesWorker ? "https://link.com/" : "https://translite.lemonsqueezy.com/billing"
+        if let url = URL(string: portal) { NSWorkspace.shared.open(url) }
+        #endif
     }
 
     /// Opens the BYOK lifetime license checkout.
     func openPurchasePage(source: String = "license_row") {
+        #if LICENSE_SANDBOX
+        statusMessage = "Use a Stripe test payment link in Sandbox."
+        #else
         AnalyticsClient.track("purchase_click", properties: [
             "product": .string("byok"),
             "source": .string(source)
         ])
-        if let url = URL(string: "https://translite.lemonsqueezy.com/checkout/buy/02a955f2-5f2b-4bb0-a70d-21b3acb3ef2f") {
+        if let url = URL(string: "https://buy.stripe.com/cNi3cv1qhflBdL2bcNbsc00") {
             NSWorkspace.shared.open(url)
         }
+        #endif
     }
 
     /// Opens the Pro subscription checkout.
-    func openProCheckout(source: String = "plan_card") {
+    func openProCheckout(yearly: Bool, source: String) {
+        #if LICENSE_SANDBOX
+        statusMessage = "Use a Stripe test payment link in Sandbox."
+        #else
         AnalyticsClient.track("purchase_click", properties: [
             "product": .string("pro"),
+            "period": .string(yearly ? "yearly" : "monthly"),
             "source": .string(source)
         ])
-        if let url = URL(string: "https://translite.lemonsqueezy.com/checkout/buy/33921d0d-951f-4b7c-885a-87c73555c808") {
+        let checkout = yearly
+            ? "https://buy.stripe.com/6oUfZhc4Va1h36ocgRbsc01"
+            : "https://buy.stripe.com/14A28rb0R1uL36o1Cdbsc02"
+        if let url = URL(string: checkout) {
             NSWorkspace.shared.open(url)
         }
+        #endif
     }
 }

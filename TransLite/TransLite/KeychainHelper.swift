@@ -5,7 +5,11 @@ import Security
 final class KeychainHelper {
     static let shared = KeychainHelper()
 
+    #if LICENSE_SANDBOX
+    private let service = "com.translite.apikey.sandbox"
+    #else
     private let service = "com.translite.apikey"
+    #endif
     private let openAIAccount = "openai-api-key"
     private let claudeAccount = "claude-api-key"
 

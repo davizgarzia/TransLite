@@ -16,12 +16,6 @@ enum LicenseKind: String, Codable {
 final class LicenseManager {
     static let shared = LicenseManager()
 
-    // LemonSqueezy product ids used to tell a Pro subscription key from a
-    // BYOK lifetime key. Must match PRO_PRODUCT_IDS in worker/src/license.ts.
-    private static let proProductIDs: Set<Int> = [
-        1352278  // TransLite Pro
-    ]
-
     // Keep the historical service name: existing licenses and instance ids
     // were stored under it before the trial was removed.
     #if LICENSE_SANDBOX
@@ -122,15 +116,40 @@ final class LicenseManager {
     // Keep the last known entitlement on connectivity failures. Retain the
     // activation on a server denial so a recovered subscription can resume.
     @MainActor func revalidateIfNeeded() async {
-        guard !checking, Date() >= nextCheck, var current = purchase else { return }
+        guard !checking, Date() >= nextCheck, hasStoredLicense else { return }
         checking = true
         defer { checking = false }
         nextCheck = Date().addingTimeInterval(60)
+        guard var current = purchase else {
+            // Validate an existing device without reserving another seat.
+            // Keep the original Keychain entry until the new record is durable.
+            guard let key = getLicenseKey(), licenseKind == .byok else { return }
+            do {
+                let reply = try await call("validate", key: key)
+                guard reply.valid == true, reply.kind == .byok,
+                      let id = reply.instance?.id, !id.isEmpty,
+                      purchase == nil, getLicenseKey() == key else { return }
+                if persist(Purchase(key: key, kind: .byok, instance: id, suspended: false)) {
+                    nextCheck = Date().addingTimeInterval(900)
+                }
+            } catch Failure.denied {
+                guard purchase == nil, getLicenseKey() == key else { return }
+                // A denied device must not inherit offline access on restart.
+                _ = persist(Purchase(key: key, kind: .byok, instance: "", suspended: true))
+            } catch { return }
+            return
+        }
         let suspended: Bool
         do {
             let reply = try await call("validate", key: current.key)
             guard reply.valid == true, reply.kind == current.kind,
-                  reply.instance?.id == current.instance else { return }
+                  let verifiedID = reply.instance?.id, !verifiedID.isEmpty else { return }
+            if current.instance.isEmpty {
+                guard purchase == current else { return }
+                _ = persist(Purchase(key: current.key, kind: current.kind, instance: verifiedID, suspended: false))
+                return
+            }
+            guard verifiedID == current.instance else { return }
             suspended = false
         } catch Failure.denied {
             suspended = true
@@ -177,19 +196,10 @@ final class LicenseManager {
             return try await activateWorker(canonical)
         }
 
-        #if LICENSE_SANDBOX && !LICENSE_TESTS
-        // Never consume a real Lemon Squeezy seat from the isolated test app.
+        #if LICENSE_SANDBOX
         throw Failure.denied
-        #elseif IMPORTED_LIFETIME && !LICENSE_SANDBOX
-        // Enable only after the final Lemon Squeezy snapshot and Worker cutover.
-        return try await activateWorker(key)
         #else
-        guard let result = await validateWithLemonSqueezy(key) else { throw Failure.denied }
-        let kind: LicenseKind = Self.proProductIDs.contains(result.productID) ? .pro : .byok
-        guard saveString(kind.rawValue, forKey: licenseKindKey),
-              result.instanceID.map({ saveString($0, forKey: licenseInstanceKey) }) ?? true,
-              saveString(key, forKey: licenseKey) else { throw Failure.storage }
-        if result.instanceID == nil { deleteString(forKey: licenseInstanceKey) }
+        return try await activateWorker(key)
         #endif
     }
 
@@ -206,13 +216,18 @@ final class LicenseManager {
 
     @MainActor func deactivateLicense() async throws {
         if let current = purchase {
+            if current.instance.isEmpty {
+                removeLicense()
+                guard !hasStoredLicense else { throw Failure.storage }
+                return
+            }
             let response = try await call("deactivate", key: current.key, instance: current.instance)
             guard response.deactivated == true else { throw Failure.unavailable }
-            deleteString(forKey: purchaseKey)
-            guard purchase == nil else { throw Failure.storage }
+            removeLicense()
+            guard !hasStoredLicense else { throw Failure.storage }
             return
         }
-        #if IMPORTED_LIFETIME && !LICENSE_SANDBOX
+        #if !LICENSE_SANDBOX
         if let key = getLicenseKey(), licenseKind == .byok {
             // Some early builds saved the device but not the activation UUID.
             // Look up the current UUID without consuming a second seat.
@@ -225,79 +240,7 @@ final class LicenseManager {
             return
         }
         #endif
-        if let key = getLicenseKey(), let instanceID = getString(forKey: licenseInstanceKey) {
-            var request = URLRequest(url: URL(string: "https://api.lemonsqueezy.com/v1/licenses/deactivate")!)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            request.httpBody = try JSONEncoder().encode(["license_key": key, "instance_id": instanceID])
-            // Preserve the original best-effort behavior for legacy installs.
-            _ = try? await session.data(for: request)
-        }
         removeLicense()
-    }
-
-    /// Validates a license key with LemonSqueezy's API
-    /// - Returns: the product id and activation instance id when valid,
-    ///   nil otherwise
-    private func validateWithLemonSqueezy(_ licenseKey: String) async -> (productID: Int, instanceID: String?)? {
-        let url = URL(string: "https://api.lemonsqueezy.com/v1/licenses/activate")!
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        // Get a unique instance identifier for this Mac
-        let instanceId = getOrCreateInstanceId()
-
-        let body: [String: Any] = [
-            "license_key": licenseKey,
-            "instance_name": instanceId
-        ]
-
-        do {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-            let (data, response) = try await session.data(for: request)
-
-            guard let httpResponse = response as? HTTPURLResponse else {
-                return nil
-            }
-
-            // 200 = activated, 400 = already activated (which is fine)
-            if httpResponse.statusCode == 200 || httpResponse.statusCode == 400 {
-                // Parse response to check if valid
-                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    let meta = json["meta"] as? [String: Any]
-                    // product_id distinguishes Pro subscription from BYOK
-                    let productID = meta?["product_id"] as? Int ?? -1
-                    // The activation instance is needed to free the seat
-                    // on deactivation
-                    let instance = json["instance"] as? [String: Any]
-                    let instanceID = instance?["id"] as? String
-
-                    // Check if license is valid (activated or already activated)
-                    if let activated = json["activated"] as? Bool, activated {
-                        return (productID, instanceID)
-                    }
-                    // Check for "already activated" error (still valid)
-                    if let error = json["error"] as? String,
-                       error.contains("already") {
-                        return (productID, instanceID)
-                    }
-                    // Check meta for valid status
-                    if let valid = meta?["valid"] as? Bool, valid {
-                        return (productID, instanceID)
-                    }
-                }
-            }
-
-            return nil
-        } catch {
-            print("License validation error: \(error)")
-            return nil
-        }
     }
 
     func removeLicense() {
@@ -422,7 +365,7 @@ final class LicenseManager {
     // MARK: - Debug Methods
 
     #if DEBUG
-    /// Saves a fake license locally WITHOUT LemonSqueezy validation —
+    /// Saves a fake license locally without server validation —
     /// the real activateLicense would reject any non-purchased key.
     func debugActivateLicense(kind: LicenseKind) {
         saveLicenseKey("DEBUG-LICENSE-KEY")

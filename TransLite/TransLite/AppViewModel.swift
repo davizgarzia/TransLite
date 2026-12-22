@@ -237,7 +237,7 @@ final class AppViewModel: ObservableObject {
         self.hasAccessibilityPermission = accessibility.hasAccessibilityPermission
 
         #if SETAPP
-        // Setapp licensing replaces LemonSqueezy entirely; never read the
+        // Setapp licensing replaces direct licensing; never read the
         // direct-build license from the Keychain.
         self.licenseKind = nil
         #else
@@ -1001,7 +1001,7 @@ final class AppViewModel: ObservableObject {
 
     func checkLicense() {
         #if !SETAPP
-        guard licenseManager.usesWorker, !isActivatingLicense else { return }
+        guard licenseManager.hasStoredLicense, !isActivatingLicense else { return }
         Task { [weak self] in
             guard let self else { return }
             await licenseManager.revalidateIfNeeded()
@@ -1055,7 +1055,7 @@ final class AppViewModel: ObservableObject {
         #if LICENSE_SANDBOX
         statusMessage = "Billing is disabled in this test build."
         #else
-        let portal = licenseManager.usesWorker ? "https://link.com/" : "https://translite.lemonsqueezy.com/billing"
+        let portal = "https://link.com/"
         if let url = URL(string: portal) { NSWorkspace.shared.open(url) }
         #endif
     }

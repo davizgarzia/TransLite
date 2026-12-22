@@ -1,6 +1,6 @@
 import Foundation
 
-// Compile with LICENSE_TESTS. URLProtocol replaces both licensing services and
+// Compile with LICENSE_TESTS. URLProtocol replaces the licensing service and
 // the manager uses a fresh in-memory Keychain per test case.
 final class Stub: URLProtocol {
     static var requests: [URL] = []
@@ -31,7 +31,25 @@ struct LicenseTests {
         do { try await original.activateLicense("replacement"); fatalError() } catch LicenseManager.Failure.alreadyLinked {}
         precondition(Stub.requests.isEmpty && original.storedLicenseKey == "legacy")
 
-        #if IMPORTED_LIFETIME
+        #if !LICENSE_SANDBOX
+        for code in [503, 403, 200] {
+            var legacy = seed
+            legacy["license-key"] = "Original-key"
+            let installed = LicenseManager(session: session, seed: legacy)
+            Stub.code = code
+            Stub.body = code == 403 ? #"{"valid":false}"# : #"{"valid":true,"kind":"byok","instance":{"id":"migrated-id"}}"#
+            let before = Stub.requests.count
+            await installed.revalidateIfNeeded()
+            precondition(Stub.requests.count == before + 1)
+            precondition(Stub.requests.last?.path == "/v1/licenses/validate")
+            precondition(installed.usesWorker == (code != 503) && installed.hasStoredLicense)
+            precondition(installed.isLicensed == (code != 403))
+            if code == 200 {
+                Stub.body = #"{"deactivated":true}"#
+                try await installed.deactivateLicense()
+                precondition(!installed.hasStoredLicense)
+            }
+        }
         let converted = LicenseManager(session: session, seed: seed)
         Stub.body = #"{"activated":true,"valid":true,"kind":"byok","instance":{"id":"migrated-id"}}"#
         try await converted.activateLicense("Original-key")
@@ -41,15 +59,9 @@ struct LicenseTests {
         try await original.deactivateLicense()
         precondition(!original.hasStoredLicense && Stub.requests.last?.path == "/v1/licenses/deactivate")
         #else
-        for (product, kind) in [(1352278, LicenseKind.pro), (42, .byok)] {
-            let client = LicenseManager(session: session, seed: seed)
-            Stub.body = #"{"activated":true,"meta":{"product_id":\#(product)},"instance":{"id":"legacy-id"}}"#
-            try await client.activateLicense("  legacy-test  ")
-            precondition(client.licenseKind == kind && !client.usesWorker)
-            precondition(Stub.requests.last?.host == "api.lemonsqueezy.com")
-            try await client.deactivateLicense()
-            precondition(!client.hasStoredLicense && Stub.requests.last?.absoluteString == "https://api.lemonsqueezy.com/v1/licenses/deactivate")
-        }
+        let isolated = LicenseManager(session: session, seed: seed)
+        do { try await isolated.activateLicense("Original-key"); fatalError() } catch LicenseManager.Failure.denied {}
+        precondition(Stub.requests.isEmpty)
         #endif
         let key = "TL-" + String(repeating: "a", count: 40)
         let client = LicenseManager(session: session, seed: seed)
@@ -77,6 +89,7 @@ struct LicenseTests {
             precondition(restored.hasStoredLicense && restored.isLicensed == (code != 403))
             precondition(Stub.requests.last?.path == "/v1/licenses/validate")
         }
-        print("PASS: legacy BYOK and Pro, Worker routing, persistence, offline access, denial and deactivation")
+        precondition(Stub.requests.allSatisfy { $0.host == LicenseManager.workerURL.host })
+        print("PASS: Lifetime and Pro, Worker routing, persistence, offline access, denial and deactivation")
     }
 }
